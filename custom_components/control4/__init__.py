@@ -76,6 +76,7 @@ PLATFORMS = [
     Platform.FAN,
     Platform.CLIMATE,
     Platform.COVER,
+    Platform.SCENE,
 ]
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -300,7 +301,7 @@ class C4WebsocketConnectionTracker:
         item_callbacks = self.hass.data[DOMAIN][self.entry.entry_id][
             CONF_WEBSOCKET
         ].item_callbacks
-        for item_id, callback in item_callbacks.items():
+        for item_id, callbacks in item_callbacks.items():
             item_attributes = await director_get_entry_variables(
                 self.hass, self.entry, item_id
             )
@@ -309,7 +310,8 @@ class C4WebsocketConnectionTracker:
                 "iddevice": item_id,
                 "data": item_attributes,
             }
-            await callback(item_id, message)
+            for callback in callbacks:
+                await callback(item_id, message)
 
         self._was_disconnected = False
 
@@ -324,8 +326,9 @@ class C4WebsocketConnectionTracker:
         item_callbacks = self.hass.data[DOMAIN][self.entry.entry_id][
             CONF_WEBSOCKET
         ].item_callbacks
-        for item_id, callback in item_callbacks.items():
-            await callback(item_id, False)
+        for item_id, callbacks in item_callbacks.items():
+            for callback in callbacks:
+                await callback(item_id, False)
 
 
 class RefreshTokensObject:

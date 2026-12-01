@@ -12,7 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from . import Control4Entity, get_items_of_category
-from .const import CONF_DIRECTOR, CONF_DIRECTOR_ALL_ITEMS, CONTROL4_ENTITY_TYPE, DOMAIN
+from .const import CONF_DIRECTOR, CONTROL4_ENTITY_TYPE, DOMAIN
 from .director_utils import director_get_entry_variables
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,7 +38,6 @@ CONTROL4_PROXY_MAPPING = {
     CONTROL4_DOOR_PROXY: BinarySensorDeviceClass.DOOR,
     CONTROL4_WINDOW_PROXY: BinarySensorDeviceClass.WINDOW,
     CONTROL4_MOTION_PROXY: BinarySensorDeviceClass.MOTION,
-    CONTROL4_GARAGE_DOOR_PROXY: BinarySensorDeviceClass.GARAGE_DOOR,
 }
 
 
@@ -48,20 +47,10 @@ async def async_setup_entry(
     """Set up Control4 binary sensor from a config entry."""
 
     entry_data = hass.data[DOMAIN][entry.entry_id]
-    director_all_items = entry_data[CONF_DIRECTOR_ALL_ITEMS]
 
     # Get items from sensors category
     items_of_category = await get_items_of_category(hass, entry, CONTROL4_CATEGORY)
     _LOGGER.debug("Found %d items in sensors category", len(items_of_category))
-
-    # Add garage door sensors from devices category, but only if they're not already in sensors
-    existing_ids = {item["id"] for item in items_of_category}
-    garage_door_sensors = [
-        item for item in director_all_items
-        if item.get("proxy") == CONTROL4_GARAGE_DOOR_PROXY and item["id"] not in existing_ids
-    ]
-    
-    items_of_category.extend(garage_door_sensors)
 
     entity_list = []
     seen_ids = set()  # Track unique IDs to prevent duplicates
@@ -71,9 +60,14 @@ async def async_setup_entry(
     for item in items_of_category:
         try:
             if item["type"] == CONTROL4_ENTITY_TYPE and item["id"]:
-                # Skip if this is a relay device (except garage door sensors)
+                # Skip if this is a relay device
                 if item.get("proxy") in CONTROL4_RELAY_PROXY_TYPES:
                     _LOGGER.debug("Skipping relay device: %s", item.get("proxy"))
+                    continue
+
+                # Garage doors are handled as covers by the cover platform
+                if item.get("proxy") == CONTROL4_GARAGE_DOOR_PROXY:
+                    _LOGGER.debug("Skipping garage door device: %s", item.get("name"))
                     continue
 
                 item_name = str(item["name"])
@@ -101,7 +95,6 @@ async def async_setup_entry(
                     CONTROL4_DOOR_PROXY,
                     CONTROL4_WINDOW_PROXY,
                     CONTROL4_MOTION_PROXY,
-                    CONTROL4_GARAGE_DOOR_PROXY,
                 ]:
                     if item["proxy"] == proxy_type:
                         item_device_class = CONTROL4_PROXY_MAPPING[proxy_type]
