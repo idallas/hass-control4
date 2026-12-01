@@ -11,10 +11,10 @@ import random
 from aiohttp import client_exceptions
 from pyControl4.account import C4Account
 from pyControl4.director import C4Director
-from pyControl4.error_handling import BadCredentials, InvalidCategory
+from pyControl4.error_handling import BadCredentials, InvalidCategory, Unauthorized
 from pyControl4.websocket import C4Websocket
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import (
     CONF_HOST,
     CONF_PASSWORD,
@@ -23,7 +23,7 @@ from homeassistant.const import (
     Platform,
     CONF_SCAN_INTERVAL,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import aiohttp_client, device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -44,6 +44,7 @@ from .const import (
     CONF_ALARM_VACATION_MODE,
     CONF_CANCEL_TOKEN_REFRESH_CALLBACK,
     CONF_CONFIG_LISTENER,
+    CONF_CONNECTION_TRACKER,
     CONF_CONTROLLER_UNIQUE_ID,
     CONF_DIRECTOR,
     CONF_DIRECTOR_ALL_ITEMS,
@@ -58,12 +59,18 @@ from .const import (
     DEFAULT_ALARM_VACATION_MODE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    RECONNECT_WATCHDOG_SEC,
     RETRY_BACKOFF_MAX_SEC,
     SCHEDULE_REFRESH_ADVANCE_SEC,
 )
 from .director_utils import director_get_entry_variables
 
 _LOGGER = logging.getLogger(__name__)
+
+# Errors that mean "the controller isn't usable right now", so setup should be
+# retried rather than abandoned. Unauthorized covers BadToken: right after a
+# controller reboot it can reject even a freshly issued director token.
+RETRYABLE_ERRORS = (client_exceptions.ClientError, asyncio.TimeoutError, Unauthorized)
 
 PLATFORMS = [
     Platform.LIGHT,
@@ -83,49 +90,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Control4 from a config entry."""
     hass.data.setdefault(DOMAIN, {})
     entry_data = hass.data[DOMAIN].setdefault(entry.entry_id, {})
-    config = entry.data
-
-    await refresh_tokens(hass, entry)
-    # Copy controller unique id from config to entry_data for use by entities
-    entry_data[CONF_CONTROLLER_UNIQUE_ID] = config[CONF_CONTROLLER_UNIQUE_ID]
-
-    # Add Control4 controller to device registry
-    try:
-        controller_href = (await entry_data[CONF_ACCOUNT].get_account_controllers())[
-            "href"
-        ]
-    except (client_exceptions.ClientError, asyncio.TimeoutError) as exception:
-        raise ConfigEntryNotReady(exception) from exception
 
     try:
-        entry_data[CONF_DIRECTOR_SW_VERSION] = await entry_data[
-            CONF_ACCOUNT
-        ].get_controller_os_version(controller_href)
-    except (client_exceptions.ClientError, asyncio.TimeoutError) as exception:
-        raise ConfigEntryNotReady(exception) from exception
-
-    _, model, mac_address = entry_data[CONF_CONTROLLER_UNIQUE_ID].split("_", 3)
-    entry_data[CONF_DIRECTOR_MODEL] = model.upper()
-
-    device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, entry_data[CONF_CONTROLLER_UNIQUE_ID])},
-        connections={(dr.CONNECTION_NETWORK_MAC, mac_address)},
-        manufacturer="Control4",
-        name=entry_data[CONF_CONTROLLER_UNIQUE_ID],
-        model=entry_data[CONF_DIRECTOR_MODEL],
-        sw_version=entry_data[CONF_DIRECTOR_SW_VERSION],
-    )
-
-    # Store all items found on controller for platforms to use
-    try:
-        director_all_items = await entry_data[CONF_DIRECTOR].get_all_item_info()
-    except (client_exceptions.ClientError, asyncio.TimeoutError) as exception:
-        raise ConfigEntryNotReady(exception) from exception
-    entry_data[CONF_DIRECTOR_ALL_ITEMS] = director_all_items
-
-    entry_data[CONF_UI_CONFIGURATION] = await entry_data[CONF_DIRECTOR].get_ui_configuration()
+        await refresh_tokens(hass, entry)
+        await _async_load_controller(hass, entry, entry_data)
+    except ConfigEntryNotReady:
+        # Leave nothing running, so HA's retry starts from a clean slate.
+        await _async_teardown(hass, entry)
+        raise
 
     # Load options from config entry
     entry_data[CONF_SCAN_INTERVAL] = entry.options.get(
@@ -164,11 +136,73 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def _async_load_controller(
+    hass: HomeAssistant, entry: ConfigEntry, entry_data: dict
+) -> None:
+    """Register the controller device and fetch the item list from the Director."""
+    config = entry.data
+    # Copy controller unique id from config to entry_data for use by entities
+    entry_data[CONF_CONTROLLER_UNIQUE_ID] = config[CONF_CONTROLLER_UNIQUE_ID]
+
+    # Add Control4 controller to device registry
+    try:
+        controller_href = (await entry_data[CONF_ACCOUNT].get_account_controllers())[
+            "href"
+        ]
+        entry_data[CONF_DIRECTOR_SW_VERSION] = await entry_data[
+            CONF_ACCOUNT
+        ].get_controller_os_version(controller_href)
+    except RETRYABLE_ERRORS as exception:
+        raise ConfigEntryNotReady(exception) from exception
+
+    _, model, mac_address = entry_data[CONF_CONTROLLER_UNIQUE_ID].split("_", 3)
+    entry_data[CONF_DIRECTOR_MODEL] = model.upper()
+
+    device_registry = dr.async_get(hass)
+    device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry_data[CONF_CONTROLLER_UNIQUE_ID])},
+        connections={(dr.CONNECTION_NETWORK_MAC, mac_address)},
+        manufacturer="Control4",
+        name=entry_data[CONF_CONTROLLER_UNIQUE_ID],
+        model=entry_data[CONF_DIRECTOR_MODEL],
+        sw_version=entry_data[CONF_DIRECTOR_SW_VERSION],
+    )
+
+    # Store all items found on controller for platforms to use
+    try:
+        entry_data[CONF_DIRECTOR_ALL_ITEMS] = await entry_data[
+            CONF_DIRECTOR
+        ].get_all_item_info()
+        entry_data[CONF_UI_CONFIGURATION] = await entry_data[
+            CONF_DIRECTOR
+        ].get_ui_configuration()
+    except RETRYABLE_ERRORS as exception:
+        raise ConfigEntryNotReady(exception) from exception
+
+
+async def _async_teardown(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Stop the websocket, token refresh and watchdog after a failed setup."""
+    entry_data = hass.data[DOMAIN].pop(entry.entry_id, {})
+    if tracker := entry_data.get(CONF_CONNECTION_TRACKER):
+        tracker.close()
+    if cancel := entry_data.get(CONF_CANCEL_TOKEN_REFRESH_CALLBACK):
+        cancel()
+    if websocket := entry_data.get(CONF_WEBSOCKET):
+        try:
+            await websocket.sio_disconnect()
+        except Exception:  # noqa: BLE001 - best effort during cleanup
+            _LOGGER.debug("Error disconnecting C4Websocket after failed setup", exc_info=True)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     entry_data = hass.data[DOMAIN][entry.entry_id]
+    # Close the tracker first, so our own disconnect doesn't arm the watchdog.
+    if tracker := entry_data.get(CONF_CONNECTION_TRACKER):
+        tracker.close()
     _LOGGER.debug("Disconnecting C4Websocket for config entry unload")
     await entry_data[CONF_WEBSOCKET].sio_disconnect()
     _LOGGER.debug("Cancelling scheduled token refresh for config entry unload")
@@ -222,7 +256,7 @@ async def refresh_tokens(hass: HomeAssistant, entry: ConfigEntry):
     controller_unique_id = config[CONF_CONTROLLER_UNIQUE_ID]
     try:
         director_token_dict = await account.get_director_bearer_token(controller_unique_id)
-    except (client_exceptions.ClientError, asyncio.TimeoutError) as exception:
+    except RETRYABLE_ERRORS as exception:
         raise ConfigEntryNotReady(exception) from exception
     no_verify_ssl_session = aiohttp_client.async_get_clientsession(
         hass, verify_ssl=False
@@ -250,6 +284,7 @@ async def refresh_tokens(hass: HomeAssistant, entry: ConfigEntry):
             connection_tracker.disconnect_callback,
         )
         entry_data[CONF_WEBSOCKET] = websocket
+        entry_data[CONF_CONNECTION_TRACKER] = connection_tracker
 
         # Silence C4Websocket related loggers, that would otherwise spam INFO logs with debugging messages
         logging.getLogger("socketio.client").setLevel(logging.WARNING)
@@ -289,9 +324,47 @@ class C4WebsocketConnectionTracker:
         self.entry = entry
 
         self._was_disconnected = False
+        self._closed = False
+        self._cancel_watchdog = None
+
+    def close(self) -> None:
+        """Stop acting on connection changes (entry unloading or setup failed)."""
+        self._closed = True
+        self._cancel_reconnect_watchdog()
+
+    def _cancel_reconnect_watchdog(self) -> None:
+        if self._cancel_watchdog is not None:
+            self._cancel_watchdog()
+            self._cancel_watchdog = None
+
+    @callback
+    def _reconnect_watchdog(self, _now) -> None:
+        """Reload the entry if the Websocket never came back.
+
+        The Websocket's own reconnect attempts reuse the existing director
+        token. After a controller reboot that token can be rejected for good
+        (BadToken), so the connection would stay down until the next scheduled
+        token refresh, up to a day later. A reload fetches fresh tokens, and if
+        the controller still refuses, setup raises ConfigEntryNotReady and HA
+        keeps retrying with backoff.
+        """
+        self._cancel_watchdog = None
+        if (
+            self._closed
+            or not self._was_disconnected
+            or self.entry.state is not ConfigEntryState.LOADED
+        ):
+            return
+        _LOGGER.warning(
+            "Websocket connection to Control4 still down after %s seconds, "
+            "reloading the integration to get fresh tokens",
+            RECONNECT_WATCHDOG_SEC,
+        )
+        self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     async def connect_callback(self) -> None:
         """Manually refresh entity states when the Websocket is reconnected after a connection drop."""
+        self._cancel_reconnect_watchdog()
         if not self._was_disconnected:
             return
 
@@ -321,6 +394,11 @@ class C4WebsocketConnectionTracker:
             "Websocket connection to Control4 lost, attempting reconnection"
         )
         self._was_disconnected = True
+
+        if not self._closed and self._cancel_watchdog is None:
+            self._cancel_watchdog = async_call_later(
+                self.hass, RECONNECT_WATCHDOG_SEC, self._reconnect_watchdog
+            )
 
         # Set all entities to unavailable
         item_callbacks = self.hass.data[DOMAIN][self.entry.entry_id][

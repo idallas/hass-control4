@@ -33,3 +33,9 @@ CONTROL4_ENTITY_TYPE = 7
 
 RETRY_BACKOFF_MAX_SEC = 30
 SCHEDULE_REFRESH_ADVANCE_SEC = 300
+
+CONF_CONNECTION_TRACKER = "connection_tracker"
+# If the websocket has not reconnected this long after a drop, reload the
+# entry to fetch fresh tokens. The websocket's own reconnects reuse the old
+# director token, which the controller rejects after it reboots.
+RECONNECT_WATCHDOG_SEC = 120
